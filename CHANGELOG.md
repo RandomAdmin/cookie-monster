@@ -4,6 +4,16 @@ All notable changes to Cookie Monster are documented here. The format is based o
 [Keep a Changelog](https://keepachangelog.com/), and the project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **Gemini CLI usage.** A Gemini section appears once Gemini CLI has signed in with
+  Google: one window per model (2.5 Pro, 2.5 Flash, …) showing the share of its quota
+  used and when it resets, the same numbers as Gemini CLI's `/stats`. It reads
+  `~/.gemini/oauth_creds.json` read-only and refreshes an expired token in memory only,
+  so the CLI's own sign-in is never touched. A Google folder used only by other tools
+  (Antigravity) does not count as Gemini CLI being set up.
+
 ## [0.8.3] — 2026-11-17
 
 ### Fixed

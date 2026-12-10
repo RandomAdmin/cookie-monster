@@ -153,7 +153,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         migrateLegacyProfiles()           // and as symlink farms, which write into the real config
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.isVisible = true
-        log("launch v\(kVersion) (pin=\(Prefs.pinnedID), every=\(Int(Prefs.interval))s, style=\(Prefs.displayMode.rawValue), claude=\(claudeInstalled()), codex=\(codexInstalled()))")
+        log("launch v\(kVersion) (pin=\(Prefs.pinnedID), every=\(Int(Prefs.interval))s, style=\(Prefs.displayMode.rawValue), claude=\(claudeInstalled()), codex=\(codexInstalled()), gemini=\(geminiInstalled()))")
         statusItem.button?.title = "🍪 …"
         menu.delegate = self          // repopulate on open → fresh "ago"/countdowns
         menu.autoenablesItems = false // the usage cards handle their own clicks
@@ -186,6 +186,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func refresh() {
         refreshClaude()
         refreshCodex()
+        refreshGemini()
         refreshProfileIdentities()
     }
 
@@ -490,6 +491,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    /// Gemini CLI has one sign-in, in ~/.gemini/oauth_creds.json, so there is no profile loop.
+    private func refreshGemini() {
+        guard geminiInstalled() else { states[.gemini] = .notConfigured; return }
+        if states[.gemini] == nil { states[.gemini] = .loading }
+        if isBlocked(.gemini) { return }
+        guard let creds = readGeminiCredentials() else {
+            log("gemini: no token in oauth_creds.json")
+            set(.gemini, .needsAuth); return
+        }
+        fetchGeminiUsage(creds: creds, email: readGeminiAccount()) { [weak self] result in
+            self?.set(.gemini, result)
+        }
+    }
+
     private func set(_ p: Provider, _ s: FetchState, generation: Int? = nil) {
         DispatchQueue.main.async {
             if let g = generation, g != self.claudeGeneration { return }
@@ -696,7 +711,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let providers = activeProviders
         if providers.isEmpty {
-            disabled(menu, "Claude Code / Codex not found on this Mac", bold: true)
+            disabled(menu, "Claude Code / Codex / Gemini CLI not found on this Mac", bold: true)
         }
         for (i, p) in providers.enumerated() {
             if i > 0 { menu.addItem(.separator()) }
@@ -729,7 +744,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             it.representedObject = p.rawValue
             menu.addItem(it)
         }
-        for p in providers { menu.addItem(profileSubmenuItem(p)) }
+        for p in providers where p.supportsProfiles { menu.addItem(profileSubmenuItem(p)) }
         menu.addItem(pinSubmenuItem())
         menu.addItem(intervalSubmenuItem())
         menu.addItem(displaySubmenuItem())

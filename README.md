@@ -10,9 +10,9 @@
 ![Swift](https://img.shields.io/badge/Swift-6-orange?logo=swift&logoColor=white)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen)](CONTRIBUTING.md)
 
-A tiny native macOS menu-bar app that shows your **Claude and Codex subscription
-usage** — the same numbers as Claude Code's "Plan usage limits" panel and Codex's
-`/status` — right in your menu bar.
+A tiny native macOS menu-bar app that shows your **Claude, Codex and Gemini CLI
+usage** — the same numbers as Claude Code's "Plan usage limits" panel, Codex's
+`/status` and Gemini CLI's `/stats` — right in your menu bar.
 
 > **Why "Cookie Monster"?** It started life as *Token Monster* — it watches Claude
 > gobble through your tokens. "Cookie Monster" just has the better appetite. 🍪
@@ -51,8 +51,8 @@ Start at Login            ✓
 Quit Cookie Monster      ⌘Q
 ```
 
-Sections only appear for the tools you actually have installed — Claude-only and
-Codex-only setups both show a single section.
+Sections only appear for the tools you actually have installed — a Mac with only
+one of them shows a single section.
 
 ## Install
 
@@ -95,7 +95,13 @@ with a `codex_cli_rs/<ver>` User-Agent, the `originator: codex_cli_rs` header an
 your `chatgpt-account-id`. That's the same data behind Codex's own rate-limit
 display.
 
-Both are polled every 60 seconds (configurable). The pinned window's percentage
+**Gemini** — reads the Google OAuth token Gemini CLI stores in
+`~/.gemini/oauth_creds.json`, asks the Code Assist backend for your project once per
+sign-in (`v1internal:loadCodeAssist`), then polls `v1internal:retrieveUserQuota`, the
+call behind Gemini CLI's own `/stats` quota view. Each model's bucket becomes one
+window showing the share used (`1 − remainingFraction`) and its reset time.
+
+All are polled every 60 seconds (configurable). The pinned window's percentage
 goes in the bar, color-coded green < 50%, orange < 80%, red ≥ 80%.
 
 **Credentials:** read with keychain UI disabled, so a read it isn't allowed to make fails
@@ -110,8 +116,12 @@ item under it, writing only if nobody refreshed in the meantime, changing only t
 fields — and stores it with Claude Code's own command
 (`security add-generic-password -U -a <user> -s <item> -X <hex>`), so the item looks
 exactly as after Claude Code's own refresh. It never writes from inside the app (that
-reset the item's access in 0.7.x and caused prompt storms). `~/.codex/auth.json` is never
-written. A token or raw API response is never logged. A small diagnostic log (status codes + percentages
+reset the item's access in 0.7.x and caused prompt storms). `~/.codex/auth.json` and
+`~/.gemini/oauth_creds.json` are never written. Gemini CLI's tokens last an hour and it
+refreshes them only while it runs, so Cookie Monster refreshes an expired one with Gemini
+CLI's own OAuth client, read from the installed CLI rather than copied into this repo,
+and keeps the result **in memory only**; Google does not rotate the refresh token, so the
+CLI's sign-in is untouched. A token or raw API response is never logged. A small diagnostic log (status codes + percentages
 only) is kept at `~/.cookie-monster/cookie-monster.log`.
 
 ## Settings
@@ -120,7 +130,8 @@ All three are in the 🍪 menu and persist across restarts:
 
 - **Pin to Menu Bar** — choose which window's percentage shows in the bar. Every
   window from every signed-in subscription is listed, grouped by provider
-  (Claude **Session** / **Week** / **Week (model)**, Codex **5h** / **Weekly**).
+  (Claude **Session** / **Week** / **Week (model)**, Codex **5h** / **Weekly**,
+  Gemini one per model, e.g. **2.5 Pro** / **2.5 Flash**).
   You can also just **click a row in the dropdown** to pin it.
 - **Update Every** — how often it polls: 1 / 2 / 5 / 15 / 30 minutes (default 5
   minutes). Both usage endpoints are rate limited on roughly an hourly quota, so
@@ -135,7 +146,7 @@ All three are in the 🍪 menu and persist across restarts:
 ./uninstall.sh
 ```
 
-Removes the app, the login item, and the log directory. Your Claude and Codex
+Removes the app, the login item, and the log directory. Your Claude, Codex and Gemini
 credentials are left untouched.
 
 If you created subscription profiles, `~/.cookie-monster/profiles/` holds their
@@ -146,8 +157,10 @@ copied settings — check it before removing the directory, and delete the
 
 - **macOS 13+ only.** Needs a Claude subscription signed into Claude Code
   (Pro / Max / Team) and/or a ChatGPT subscription signed into the Codex CLI
-  (Plus / Pro / Business). It reports whatever accounts those CLIs are
-  authenticated as.
+  (Plus / Pro / Business) and/or a Google account signed into Gemini CLI (Login with
+  Google). It reports whatever accounts those CLIs are authenticated as. Gemini CLI has
+  no config-dir variable, so it gets one section and no subscription switcher; an
+  API-key or Vertex AI setup has no quota to show.
 - **Rate limits.** Both endpoints return `429` with a `Retry-After` of up to an
   hour if you poll too often. Cookie Monster honours it, keeps showing the last
   good reading with a `rate limited · <countdown>` note, and retries once the
@@ -155,11 +168,13 @@ copied settings — check it before removing the directory, and delete the
 - **Token refresh:** Claude tokens are refreshed automatically (see *How it works*).
   If a section still shows *token expired* or *not signed in*, the refresh token
   itself is gone (they last weeks) — sign in again with `claude`. Codex tokens are
-  not refreshed by the app; run `codex` once if its section says so.
+  not refreshed by the app; run `codex` once if its section says so. Gemini tokens are
+  refreshed in memory; if its section says *not signed in*, run `gemini` and sign in.
 - Both usage endpoints are **undocumented** and may change without notice. If the
   numbers stop appearing, check the field names in [`src/Core.swift`](src/Core.swift)
   (`five_hour` / `seven_day` / `seven_day_opus` / `seven_day_sonnet` for Claude,
-  `rate_limit`, `additional_rate_limits` and `code_review_rate_limit` for Codex).
+  `rate_limit`, `additional_rate_limits` and `code_review_rate_limit` for Codex,
+  `buckets[].modelId` / `remainingFraction` / `resetTime` for Gemini).
 - **Codex windows vary by plan.** On Pro, `rate_limit.secondary_window` is null
   and the plan's own window is the *weekly* one, so you'll see a single Weekly bar.
   (The only 5h clock on that plan belongs to a per-model bucket.) Cookie Monster reads it and
@@ -172,7 +187,7 @@ copied settings — check it before removing the directory, and delete the
 
 | Path | What |
 |------|------|
-| [`src/Core.swift`](src/Core.swift) | Shared logic — credential reads, Claude + Codex usage fetch, formatting |
+| [`src/Core.swift`](src/Core.swift) | Shared logic — credential reads, Claude + Codex + Gemini usage fetch, formatting |
 | [`src/App.swift`](src/App.swift)   | The menu-bar UI (AppKit `NSStatusItem`) |
 | [`build.sh`](build.sh)             | Compile the `.app` bundle |
 | [`install.sh`](install.sh) / [`uninstall.sh`](uninstall.sh) | Install/remove to `~/Applications` |

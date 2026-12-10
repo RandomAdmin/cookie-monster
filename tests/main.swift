@@ -350,5 +350,75 @@ do {
           cols([both, sonnet], "claude.weekModel"), "claude.session:Session,claude.weekModel:Week model")
 }
 
+// --- Gemini: one sign-in, read-only, quota buckets become "used" windows ---------------
+do {
+    check("gemini: not set up when ~/.gemini holds only other tools",
+          "\(geminiInstalled())", "false")
+    let gdir = (home as NSString).appendingPathComponent(".gemini")
+    try? fm.createDirectory(atPath: (gdir as NSString).appendingPathComponent("antigravity"),
+                            withIntermediateDirectories: true)
+    check("gemini: an Antigravity folder alone doesn't count", "\(geminiInstalled())", "false")
+    let credsPath = (gdir as NSString).appendingPathComponent("oauth_creds.json")
+    try! #"{"access_token":"AT","refresh_token":"RT","expiry_date":1778954561620,"token_type":"Bearer"}"#
+        .write(toFile: credsPath, atomically: true, encoding: .utf8)
+    try! #"{"active":"me@example.com","old":[]}"#
+        .write(toFile: (gdir as NSString).appendingPathComponent("google_accounts.json"),
+               atomically: true, encoding: .utf8)
+    let before = sha(credsPath)
+    check("gemini: set up once the CLI has signed in", "\(geminiInstalled())", "true")
+    let c = readGeminiCredentials()
+    check("gemini: tokens read", "\(c?.accessToken ?? "?")/\(c?.refreshToken ?? "?")", "AT/RT")
+    check("gemini: expiry is milliseconds", "\(Int(c?.expiresAt?.timeIntervalSince1970 ?? 0))", "1778954561")
+    check("gemini: account read", readGeminiAccount() ?? "?", "me@example.com")
+    check("gemini: oauth_creds.json untouched", sha(credsPath), before)
+    check("gemini: exactly one profile", "\(listProfiles(.gemini).count)", "1")
+    check("gemini: sign-in command", signInCommand(.gemini, profileDir: Provider.gemini.defaultConfigDir), "gemini")
+    check("gemini: no shell function", "\(kShellSnippet.contains("gemini"))", "false")
+
+    let quota: [String: Any] = ["buckets": [
+        ["modelId": "gemini-2.5-pro", "remainingFraction": 0.75, "resetTime": "2026-12-11T10:00:00Z", "tokenType": "REQUESTS"],
+        ["modelId": "gemini-2.5-pro", "remainingFraction": 0.9, "resetTime": "2026-12-11T10:00:00Z", "tokenType": "TOKENS"],
+        ["modelId": "gemini-2.5-pro_vertex", "remainingFraction": 0.1],
+        ["modelId": "gemini-2.5-flash-lite", "remainingFraction": 1],
+        ["modelId": "gemini-2.5-flash", "remainingFraction": 0],
+        ["remainingFraction": 0.5],                                 // no model: skipped
+        ["modelId": "gemini-3-pro-preview"],                        // no fraction: skipped
+    ]]
+    let ms = geminiMetrics(quota)
+    check("gemini: one window per model, vertex twins dropped, fuller bucket kept",
+          ms.map { "\($0.id)=\(Int($0.pct))" }.joined(separator: ","),
+          "gemini.gemini-2-5-flash=100,gemini.gemini-2-5-flash-lite=0,gemini.gemini-2-5-pro=25")
+    check("gemini: model labels", ms.map { $0.name }.joined(separator: ","), "2.5 Flash,2.5 Flash Lite,2.5 Pro")
+    check("gemini: reset time parsed", "\(Int(ms[2].resets?.timeIntervalSince1970 ?? 0))", "1796983200")
+    check("gemini: plan from paid tier",
+          geminiPlanName(["paidTier": ["name": "Google AI Pro"], "currentTier": ["id": "standard-tier"]]), "Google AI Pro")
+    check("gemini: plan from free tier id", geminiPlanName(["currentTier": ["id": "free-tier", "name": "x"]]), "Free")
+    check("gemini: project as string", geminiProject(["cloudaicompanionProject": "p-1"]) ?? "nil", "p-1")
+    check("gemini: project as object", geminiProject(["cloudaicompanionProject": ["id": "p-2"]]) ?? "nil", "p-2")
+    check("gemini: not onboarded → no project", geminiProject(["currentTier": [:]]) ?? "nil", "nil")
+
+    // The OAuth client is read from the installed CLI, never kept in this repo.
+    let pkg = (home as NSString).appendingPathComponent("lib/node_modules/@google/gemini-cli")
+    try? fm.createDirectory(atPath: (pkg as NSString).appendingPathComponent("bundle"), withIntermediateDirectories: true)
+    try! #"{"name":"@google/gemini-cli","version":"0.0.0"}"#
+        .write(toFile: (pkg as NSString).appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
+    try! "console.log(1)".write(toFile: (pkg as NSString).appendingPathComponent("bundle/gemini.js"),
+                                atomically: true, encoding: .utf8)
+    try! "var OAUTH_CLIENT_ID = \"123-abc.apps.googleusercontent.com\";\nvar OAUTH_CLIENT_SECRET = \"test-secret_1\";"
+        .write(toFile: (pkg as NSString).appendingPathComponent("bundle/chunk-X.js"), atomically: true, encoding: .utf8)
+    let bin = (home as NSString).appendingPathComponent(".local/bin")
+    try? fm.createDirectory(atPath: bin, withIntermediateDirectories: true)
+    try? fm.createSymbolicLink(atPath: (bin as NSString).appendingPathComponent("gemini"),
+                               withDestinationPath: (pkg as NSString).appendingPathComponent("bundle/gemini.js"))
+    let roots = geminiCLIPackageRoots()
+    check("gemini: CLI package found through the gemini symlink",
+          "\(roots.contains { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path == URL(fileURLWithPath: pkg).resolvingSymlinksInPath().path })", "true")
+    let client = findGeminiOAuthClient(in: pkg)
+    check("gemini: OAuth client read from the CLI", "\(client?.id ?? "nil")|\(client?.secret ?? "nil")",
+          "123-abc.apps.googleusercontent.com|test-secret_1")
+    check("gemini: no client in a folder without the CLI",
+          "\(findGeminiOAuthClient(in: home) == nil)", "true")
+}
+
 print(failures == 0 ? "\nALL PASS" : "\n\(failures) FAILED")
 exit(failures == 0 ? 0 : 1)

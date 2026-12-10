@@ -14,6 +14,12 @@ let kClaudeConfigPath = (cmHome() as NSString).appendingPathComponent(".claude.j
 let kCodexUsageURL = URL(string: "https://chatgpt.com/backend-api/codex/usage")!
 let kCodexDir = (cmHome() as NSString).appendingPathComponent(".codex")
 let kCodexAuthPath = (kCodexDir as NSString).appendingPathComponent("auth.json")
+/// Gemini CLI talks to the Code Assist backend; these are the two calls its `/stats` uses.
+let kGeminiCodeAssistBase = "https://cloudcode-pa.googleapis.com/v1internal"
+let kGeminiTokenURL = URL(string: "https://oauth2.googleapis.com/token")!
+let kGeminiDir = (cmHome() as NSString).appendingPathComponent(".gemini")
+let kGeminiCredsPath = (kGeminiDir as NSString).appendingPathComponent("oauth_creds.json")
+let kGeminiAccountsPath = (kGeminiDir as NSString).appendingPathComponent("google_accounts.json")
 let kLoginPlistLabel = "com.pflugpeil.cookiemonster"
 let kPollInterval: TimeInterval = 300
 /// Inactive profiles only feed the switcher; they don't need the active one's freshness.
@@ -56,26 +62,49 @@ func fileLog(_ msg: String) {
 // MARK: - Providers
 
 enum Provider: String, CaseIterable {
-    case claude, codex
-    var label: String { self == .claude ? "Claude" : "Codex" }
-    /// Where "Open … Usage" sends you.
+    case claude, codex, gemini
+    var label: String {
+        switch self {
+        case .claude: return "Claude"
+        case .codex:  return "Codex"
+        case .gemini: return "Gemini"
+        }
+    }
+    /// Where "Open … Usage" sends you. Google has no per-account usage page for Gemini CLI,
+    /// so Gemini links to the page that explains its limits.
     var usageURL: URL {
-        self == .claude ? URL(string: "https://claude.ai/settings/usage")!
-                        : URL(string: "https://chatgpt.com/codex/settings/usage")!
+        switch self {
+        case .claude: return URL(string: "https://claude.ai/settings/usage")!
+        case .codex:  return URL(string: "https://chatgpt.com/codex/settings/usage")!
+        case .gemini: return URL(string: "https://geminicli.com/docs/resources/quota-and-pricing/")!
+        }
     }
     /// Shown when the provider is installed but not signed in.
     var signInHint: String {
-        self == .claude ? "Open Claude Code and sign in, then Refresh"
-                        : "Run `codex` and sign in with ChatGPT, then Refresh"
+        switch self {
+        case .claude: return "Open Claude Code and sign in, then Refresh"
+        case .codex:  return "Run `codex` and sign in with ChatGPT, then Refresh"
+        case .gemini: return "Run `gemini` and sign in with Google, then Refresh"
+        }
     }
+
+    /// Whether the menu offers several subscriptions for this provider. Gemini CLI has no
+    /// config-dir variable to point it at a second sign-in, so it has exactly one.
+    var supportsProfiles: Bool { self != .gemini }
 
     /// The environment variable that points the CLI at a different config directory.
     /// Setting it selects that directory's own credentials, which is what lets two
     /// subscriptions stay signed in at once.
-    var configEnvVar: String { self == .claude ? "CLAUDE_CONFIG_DIR" : "CODEX_HOME" }
-    var cliName: String { self == .claude ? "claude" : "codex" }
+    var configEnvVar: String {
+        switch self {
+        case .claude: return "CLAUDE_CONFIG_DIR"
+        case .codex:  return "CODEX_HOME"
+        case .gemini: return ""          // none; see supportsProfiles
+        }
+    }
+    var cliName: String { rawValue }
     var defaultConfigDir: String {
-        (cmHome() as NSString).appendingPathComponent(self == .claude ? ".claude" : ".codex")
+        (cmHome() as NSString).appendingPathComponent("." + rawValue)
     }
     var profilesDir: String { (kProfilesRoot as NSString).appendingPathComponent(rawValue) }
     var activeProfileFile: String {
@@ -86,11 +115,16 @@ enum Provider: String, CaseIterable {
     /// accumulates (Claude's `projects`, Codex's `sessions`/`archived_sessions`/sqlite) are
     /// excluded by omission rather than by trying to enumerate them.
     var profileSeed: [String] {
-        self == .claude
-            ? ["settings.json", "settings.local.json", "CLAUDE.md",
-               "commands", "agents", "hooks", "skills", "plugins"]
+        switch self {
+        case .claude:
+            return ["settings.json", "settings.local.json", "CLAUDE.md",
+                    "commands", "agents", "hooks", "skills", "plugins"]
+        case .codex:
             // Codex keeps its MCP servers in config.toml, so parity is cheap here.
-            : ["config.toml", "hooks.json", "AGENTS.md", "prompts", "skills"]
+            return ["config.toml", "hooks.json", "AGENTS.md", "prompts", "skills"]
+        case .gemini:
+            return []
+        }
     }
 }
 
@@ -138,6 +172,12 @@ struct Credentials {
 struct CodexCredentials {
     var accessToken: String
     var accountId: String
+}
+
+struct GeminiCredentials {
+    var accessToken: String
+    var refreshToken: String?
+    var expiresAt: Date?
 }
 
 // MARK: - Claude Code version (for the User-Agent header)
@@ -589,6 +629,36 @@ func readCodexCredentials(dir: String? = nil) -> CodexCredentials? {
                             accountId: (tokens["account_id"] as? String) ?? "")
 }
 
+// MARK: - Gemini credentials (~/.gemini/oauth_creds.json)
+
+/// True when Gemini CLI has signed in on this Mac at least once. `~/.gemini` alone is not
+/// enough: Google's other tools (Antigravity) keep their own folders under it.
+/// `google_accounts.json` outlives a sign-out, so a signed-out CLI still shows its card.
+func geminiInstalled() -> Bool {
+    let fm = FileManager.default
+    return fm.fileExists(atPath: kGeminiCredsPath) || fm.fileExists(atPath: kGeminiAccountsPath)
+}
+
+/// Reads the Google OAuth token Gemini CLI stores on disk. Read-only, like Codex: the file
+/// is never rewritten, so a running `gemini` is never disturbed.
+func readGeminiCredentials(path: String = kGeminiCredsPath) -> GeminiCredentials? {
+    guard let data = FileManager.default.contents(atPath: path),
+          let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+    let access = (root["access_token"] as? String) ?? ""
+    let refresh = (root["refresh_token"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+    guard !access.isEmpty || refresh != nil else { return nil }
+    let expires = (root["expiry_date"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue / 1000) }
+    return GeminiCredentials(accessToken: access, refreshToken: refresh, expiresAt: expires)
+}
+
+/// The account Gemini CLI says is active.
+func readGeminiAccount(path: String = kGeminiAccountsPath) -> String? {
+    guard let data = FileManager.default.contents(atPath: path),
+          let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let email = root["active"] as? String, !email.isEmpty else { return nil }
+    return email
+}
+
 // MARK: - Claude profiles (copy-based; never writes outside ~/.cookie-monster)
 
 /// NSHomeDirectory() reads getpwuid and ignores $HOME, so tests cannot sandbox it.
@@ -687,6 +757,7 @@ func listProfiles(_ provider: Provider) -> [Profile] {
     var out = [Profile(provider: provider,
                        name: profileDisplayName(provider.defaultConfigDir, fallback: "Default"),
                        configDir: provider.defaultConfigDir)]
+    guard provider.supportsProfiles else { return out }
     let root = provider.profilesDir
     // "<profile>.lock" is Claude Code's legacy refresh lock for that profile — a directory
     // that sits right here while any refresh runs. It is not a profile.
@@ -947,6 +1018,8 @@ func claudeProfileIdentity(_ prof: Profile) -> AuthStatus? {
 /// while leaving the profile the user selected still signed out.
 func signInCommand(_ provider: Provider, profileDir: String) -> String {
     let cli = provider.cliName
+    // Gemini CLI signs in on first run; it has no login verb and no profile variable.
+    guard provider.supportsProfiles else { return cli }
     let verb = provider == .claude ? "/login" : "login"
     if profileDir == provider.defaultConfigDir {
         // The default profile is reached by leaving the variable UNSET; setting it to
@@ -1906,6 +1979,278 @@ func fetchCodexUsage(creds: CodexCredentials, completion: @escaping (FetchState)
                                      metrics: metrics,
                                      fetchedAt: Date())))
     }.resume()
+}
+
+// MARK: - Gemini fetch
+
+/// Gemini CLI's own OAuth client (packages/core/src/code_assist/oauth2.ts). Google treats an
+/// installed app's client secret as public and the CLI ships it in its source, but secret
+/// scanners rightly refuse it in a repo, so it is read from the installed CLI instead of
+/// being copied here. Without it the app simply doesn't refresh: the card says to run
+/// `gemini` once, as it does for Codex.
+private let geminiClientLock = NSLock()
+private var geminiClientCache: (id: String, secret: String)?
+private var geminiClientLookedAt: Date?
+
+func geminiOAuthClient() -> (id: String, secret: String)? {
+    geminiClientLock.lock(); defer { geminiClientLock.unlock() }
+    if let c = geminiClientCache { return c }
+    // Scanning the CLI's files is cheap but not free; after a miss, look again in 10 minutes.
+    if let last = geminiClientLookedAt, Date().timeIntervalSince(last) < 600 { return nil }
+    geminiClientLookedAt = Date()
+    for root in geminiCLIPackageRoots() {
+        if let c = findGeminiOAuthClient(in: root) {
+            geminiClientCache = c
+            return c
+        }
+    }
+    log("gemini: couldn't find Gemini CLI's OAuth client; tokens won't be refreshed")
+    return nil
+}
+
+/// Where the `@google/gemini-cli` package lives, found from the `gemini` command. A login
+/// item gets a bare PATH, so the usual install locations are tried as well.
+func geminiCLIPackageRoots() -> [String] {
+    let fm = FileManager.default
+    let home = cmHome()
+    var dirs = (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map(String.init)
+    dirs += ["/opt/homebrew/bin", "/usr/local/bin", "\(home)/.local/bin", "\(home)/.npm-global/bin",
+             "\(home)/.volta/bin", "\(home)/.bun/bin"]
+    let nvm = "\(home)/.nvm/versions/node"
+    for v in (try? fm.contentsOfDirectory(atPath: nvm)) ?? [] { dirs.append("\(nvm)/\(v)/bin") }
+    var roots: [String] = []
+    for dir in dirs {
+        let bin = (dir as NSString).appendingPathComponent("gemini")
+        guard fm.fileExists(atPath: bin) else { continue }
+        var cur = (URL(fileURLWithPath: bin).resolvingSymlinksInPath().path as NSString).deletingLastPathComponent
+        for _ in 0..<6 {
+            let pkg = (cur as NSString).appendingPathComponent("package.json")
+            if let d = fm.contents(atPath: pkg),
+               let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+               j["name"] as? String == "@google/gemini-cli" {
+                if !roots.contains(cur) { roots.append(cur) }
+                break
+            }
+            cur = (cur as NSString).deletingLastPathComponent
+        }
+    }
+    return roots
+}
+
+/// The client id and secret in a Gemini CLI package: the bundled build keeps them in
+/// `bundle/*.js`, an unbundled one in gemini-cli-core's `code_assist/oauth2.js`.
+func findGeminiOAuthClient(in root: String) -> (id: String, secret: String)? {
+    let fm = FileManager.default
+    var files: [String] = []
+    let bundle = (root as NSString).appendingPathComponent("bundle")
+    for f in ((try? fm.contentsOfDirectory(atPath: bundle)) ?? []).sorted() where f.hasSuffix(".js") {
+        files.append((bundle as NSString).appendingPathComponent(f))
+    }
+    for core in ["node_modules/@google/gemini-cli-core", "../gemini-cli-core"] {
+        files.append(((root as NSString).appendingPathComponent(core) as NSString)
+            .appendingPathComponent("dist/src/code_assist/oauth2.js"))
+    }
+    func capture(_ text: String, _ pattern: String) -> String? {
+        guard let re = try? NSRegularExpression(pattern: pattern),
+              let m = re.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let r = Range(m.range(at: 1), in: text) else { return nil }
+        return String(text[r])
+    }
+    for f in files {
+        guard let text = try? String(contentsOfFile: f, encoding: .utf8),
+              text.contains("OAUTH_CLIENT_SECRET") else { continue }
+        if let id = capture(text, #"OAUTH_CLIENT_ID\s*=\s*['"]([0-9A-Za-z._-]+\.apps\.googleusercontent\.com)['"]"#),
+           let secret = capture(text, #"OAUTH_CLIENT_SECRET\s*=\s*['"]([0-9A-Za-z_-]+)['"]"#) {
+            return (id, secret)
+        }
+    }
+    return nil
+}
+
+/// "gemini-2.5-flash-lite" → "2.5 Flash Lite".
+func geminiModelLabel(_ modelId: String) -> String {
+    var s = modelId
+    if s.hasPrefix("gemini-") { s.removeFirst("gemini-".count) }
+    return s.split(separator: "-").map { part -> String in
+        guard let first = part.first, first.isLetter else { return String(part) }
+        return first.uppercased() + part.dropFirst()
+    }.joined(separator: " ")
+}
+
+/// Gemini CLI's quota comes as one bucket per model,
+/// `{modelId, remainingFraction, resetTime, tokenType}`. Each becomes a window showing the
+/// share USED, like the other providers. `_vertex` twins meter the same model through
+/// Vertex AI, which a personal sign-in never uses, so they are left out; a model reported
+/// twice (once per token type) keeps its fuller bucket.
+func geminiMetrics(_ root: [String: Any]) -> [Metric] {
+    var best: [String: (used: Double, resets: Date?)] = [:]
+    for case let b as [String: Any] in (root["buckets"] as? [Any]) ?? [] {
+        guard let model = b["modelId"] as? String, !model.isEmpty, !model.hasSuffix("_vertex"),
+              let left = (b["remainingFraction"] as? NSNumber)?.doubleValue else { continue }
+        let used = min(100, max(0, (1 - left) * 100))
+        if let seen = best[model], seen.used >= used { continue }
+        best[model] = (used, parseDate(b["resetTime"] as? String))
+    }
+    return best.keys.sorted().map { model in
+        Metric(id: "gemini.\(slug(model))", provider: .gemini, name: geminiModelLabel(model),
+               pct: best[model]!.used, resets: best[model]!.resets)
+    }
+}
+
+/// The plan name from loadCodeAssist: a paid tier names itself; the built-in tiers are
+/// reported by id.
+func geminiPlanName(_ load: [String: Any]) -> String {
+    if let paid = load["paidTier"] as? [String: Any], let name = paid["name"] as? String, !name.isEmpty {
+        return name
+    }
+    let tier = (load["currentTier"] as? [String: Any]) ?? [:]
+    switch tier["id"] as? String {
+    case "free-tier"?:     return "Free"
+    case "standard-tier"?: return "Standard"
+    case "legacy-tier"?:   return "Legacy"
+    default:               return (tier["name"] as? String) ?? ""
+    }
+}
+
+/// The Code Assist project loadCodeAssist assigned: a bare id or `{id: …}`.
+func geminiProject(_ load: [String: Any]) -> String? {
+    if let s = load["cloudaicompanionProject"] as? String, !s.isEmpty { return s }
+    if let o = load["cloudaicompanionProject"] as? [String: Any], let s = o["id"] as? String, !s.isEmpty { return s }
+    return nil
+}
+
+private let geminiLock = NSLock()
+/// A token refreshed by us, kept in memory only and keyed by the refresh token it came from,
+/// so signing in as someone else never reuses it. Google does not rotate refresh tokens on
+/// refresh, so this leaves Gemini CLI's own sign-in exactly as it was.
+private var geminiRefreshed: (refreshToken: String, accessToken: String, expiresAt: Date)?
+/// loadCodeAssist answers the same thing for the life of a sign-in; ask once per sign-in.
+private var geminiSetup: (key: String, project: String, plan: String)?
+
+private func geminiRequest(_ url: URL, token: String, body: [String: Any]) -> URLRequest {
+    var req = URLRequest(url: url)
+    req.httpMethod = "POST"
+    req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    req.setValue("cookie-monster/\(kVersion)", forHTTPHeaderField: "User-Agent")
+    req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+    req.timeoutInterval = 20
+    return req
+}
+
+/// A usable access token: Gemini CLI's own while it is fresh, else one we refreshed.
+/// Gemini CLI refreshes only while it runs, and its tokens last an hour, so without this
+/// the card would sit at "expired" for anyone who doesn't keep `gemini` open.
+func geminiAccessToken(_ creds: GeminiCredentials, completion: @escaping (Result<String, GeminiAuthError>) -> Void) {
+    if !creds.accessToken.isEmpty, let exp = creds.expiresAt, exp > Date().addingTimeInterval(60) {
+        completion(.success(creds.accessToken)); return
+    }
+    guard let refresh = creds.refreshToken, let client = geminiOAuthClient() else {
+        completion(.failure(.expired)); return
+    }
+    geminiLock.lock()
+    let cached = geminiRefreshed
+    geminiLock.unlock()
+    if let c = cached, c.refreshToken == refresh, c.expiresAt > Date().addingTimeInterval(60) {
+        completion(.success(c.accessToken)); return
+    }
+    var req = URLRequest(url: kGeminiTokenURL)
+    req.httpMethod = "POST"
+    req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+    var form = URLComponents()
+    form.queryItems = [URLQueryItem(name: "grant_type", value: "refresh_token"),
+                       URLQueryItem(name: "refresh_token", value: refresh),
+                       URLQueryItem(name: "client_id", value: client.id),
+                       URLQueryItem(name: "client_secret", value: client.secret)]
+    // URLComponents leaves "+" alone, which a form body reads as a space.
+    req.httpBody = form.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B").data(using: .utf8)
+    req.timeoutInterval = 20
+    kHTTP.dataTask(with: req) { data, resp, err in
+        if let err = err { completion(.failure(.other(err.localizedDescription))); return }
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        let root = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+        if status == 400 || status == 401 {
+            // invalid_grant: the sign-in was revoked or has lapsed. Only `gemini` can fix it.
+            log("gemini token refresh http \(status) (\(root["error"] as? String ?? "?")) → needs sign-in")
+            completion(.failure(.signedOut)); return
+        }
+        guard status == 200, let token = root["access_token"] as? String, !token.isEmpty else {
+            log("gemini token refresh http \(status)")
+            completion(.failure(.other("HTTP \(status)"))); return
+        }
+        let life = (root["expires_in"] as? NSNumber)?.doubleValue ?? 3600
+        geminiLock.lock()
+        geminiRefreshed = (refresh, token, Date().addingTimeInterval(life))
+        geminiLock.unlock()
+        completion(.success(token))
+    }.resume()
+}
+
+enum GeminiAuthError: Error { case expired, signedOut, other(String) }
+
+/// Shared handling for the two Code Assist calls. Returns nil after reporting a failure.
+private func geminiJSON(_ who: String, _ data: Data?, _ resp: URLResponse?, _ err: Error?,
+                        _ completion: (FetchState) -> Void) -> [String: Any]? {
+    if let err = err {
+        log("gemini \(who) error: \(err.localizedDescription)")
+        completion(.error(err.localizedDescription)); return nil
+    }
+    guard let http = resp as? HTTPURLResponse else { completion(.error("no response")); return nil }
+    if http.statusCode == 401 || http.statusCode == 403 {
+        log("gemini \(who) http \(http.statusCode) → needs auth\(rateLimitDiagnostics(http, data))")
+        completion(.needsAuth); return nil
+    }
+    if http.statusCode == 429 { completion(rateLimitedState(http, data, "gemini")); return nil }
+    guard http.statusCode == 200, let data = data,
+          let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        log("gemini \(who) http \(http.statusCode)\(rateLimitDiagnostics(http, data))")
+        completion(.error("HTTP \(http.statusCode)")); return nil
+    }
+    return root
+}
+
+func fetchGeminiUsage(creds: GeminiCredentials, email: String?, completion: @escaping (FetchState) -> Void) {
+    geminiAccessToken(creds) { result in
+        let token: String
+        switch result {
+        case .success(let t): token = t
+        case .failure(.expired): completion(.tokenExpired); return
+        case .failure(.signedOut): completion(.needsAuth); return
+        case .failure(.other(let msg)): completion(.error(msg)); return
+        }
+        let key = creds.refreshToken ?? creds.accessToken
+        geminiLock.lock()
+        let setup = geminiSetup?.key == key ? geminiSetup : nil
+        geminiLock.unlock()
+
+        func quota(project: String, plan: String) {
+            let url = URL(string: "\(kGeminiCodeAssistBase):retrieveUserQuota")!
+            kHTTP.dataTask(with: geminiRequest(url, token: token, body: ["project": project])) { data, resp, err in
+                guard let root = geminiJSON("quota", data, resp, err, completion) else { return }
+                let metrics = geminiMetrics(root)
+                log("gemini ok " + metrics.map { "\($0.name)=\(Int($0.pct))%" }.joined(separator: " "))
+                completion(.ok(ProviderUsage(provider: .gemini, plan: plan, email: email,
+                                             metrics: metrics, fetchedAt: Date())))
+            }.resume()
+        }
+        if let s = setup { quota(project: s.project, plan: s.plan); return }
+
+        let url = URL(string: "\(kGeminiCodeAssistBase):loadCodeAssist")!
+        let body: [String: Any] = ["metadata": ["ideType": "IDE_UNSPECIFIED",
+                                                "platform": "PLATFORM_UNSPECIFIED",
+                                                "pluginType": "GEMINI"]]
+        kHTTP.dataTask(with: geminiRequest(url, token: token, body: body)) { data, resp, err in
+            guard let load = geminiJSON("setup", data, resp, err, completion) else { return }
+            guard let project = geminiProject(load) else {
+                // Not onboarded yet: Gemini CLI finishes that on its first run.
+                log("gemini: no Code Assist project yet")
+                completion(.error("run `gemini` once to finish setup")); return
+            }
+            let plan = geminiPlanName(load)
+            geminiLock.lock(); geminiSetup = (key, project, plan); geminiLock.unlock()
+            quota(project: project, plan: plan)
+        }.resume()
+    }
 }
 
 // MARK: - Pure formatting helpers (no AppKit)
